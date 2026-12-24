@@ -64,11 +64,17 @@ class AudioStream(
         val control = bindAnyPort(bindAddress)
         dataSocket = data
         controlSocket = control
-        dataThread = Thread({ runData(data, listener) }, "airplay-audio-rx").apply {
+        dataThread = Thread({
+            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO) }
+            runData(data, listener)
+        }, "airplay-audio-rx").apply {
             isDaemon = true
             start()
         }
-        controlThread = Thread({ runControl(control) }, "airplay-rtcp-rx").apply {
+        controlThread = Thread({
+            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY) }
+            runControl(control)
+        }, "airplay-rtcp-rx").apply {
             isDaemon = true
             start()
         }
@@ -86,9 +92,9 @@ class AudioStream(
     private fun runData(socket: DatagramSocket, listener: Listener) {
         val stats = StreamReceiveStats("audio type=$streamType", onDiagnostic)
         val buffer = ByteArray(DATAGRAM_BYTES)
+        val packet = DatagramPacket(buffer, buffer.size)
         try {
             while (!closed.get()) {
-                val packet = DatagramPacket(buffer, buffer.size)
                 try {
                     stats.reading()
                     socket.receive(packet)

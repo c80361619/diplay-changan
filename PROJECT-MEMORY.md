@@ -126,6 +126,23 @@
   6. `usb_auto_confirm_service_config.xml`：增加 `packageNames="com.android.systemui,android"`，只接收与 USB 权限弹窗相关的系统包事件。
 - **验证**：`:mobile:assembleDebug` 与 `:mobile:assembleRelease`（含签名与离线 MFi 资产）均编译通过；`shared` 单元测试因分支历史原因（`RemoteMfiAuthenticationClientTest` 依赖 JDK 内置 `sun.net.httpserver`）在 JDK17 下无法编译，与本次改动无关。
 
+### 3.18 触摸热路径与画面延迟专项优化（v1.0.5-cs75）
+- **问题定位**：
+  1. `AirPlaySession.sendCommandLocked` 每次发触摸事件都无条件执行 `trace("... bodyHex=${body.toHex()}")`：`toHex()` 用 `"%02x".format` 逐字节格式化，再经 `CarPlayController.debugLog` 写一整条长 `Log.i`，最后才被 `DiagnosticRedactor` 按 TRACE 丢弃；拖动时每秒 60~100 次 MOVE 全部走这条路径，且 `touchExecutor` 为无界队列默认优先级，造成触摸发不出去/积压；
+  2. `KitKatCompat.inputBufferCompat` 在 API<21 每次调用都会新建 `ByteBuffer[]`（视频每帧、音频每包各一次），`drainOutput`/`drainCodec` 每次 new `BufferInfo`；
+  3. 视频解码 `MAX_FRAME_AGE_NS=800ms`、KitKat 队列 24 帧/3MiB，解码略慢时可静默堆积近 800ms 延迟才整队重同步；
+  4. `airplay-screen`、`carplay-audio`、`airplay-audio-rx`、`airplay-control` 线程均为默认优先级；`ScreenStream` 未设置 TCP 接收缓冲；`chachaOpen/chachaSeal` 每次 new BC `ChaCha20Poly1305` 引擎；
+  5. 音乐缓冲默认实际为 500ms，但界面文案写着“300 毫秒 · 默认”。
+- **改动**：
+  1. `AirPlaySession`：新增 `AirPlayProtocolTrace` 开关（随设置页“调试日志”开关联动），`trace` 改为 lambda 惰性求值，关闭时不拼字符串、不写 logcat；`airplay-control` 线程 `THREAD_PRIORITY_DISPLAY`；
+  2. `CarPlayController`：`touchExecutor` 命名线程并设 `THREAD_PRIORITY_DISPLAY`；MOVE 事件合并（最新坐标覆盖，DOWN/UP/多指事件不合并且清空待发 MOVE），避免慢通道积压旧坐标；`CarPlayHostActivity.onHostTouch` 传入 `isMove`；
+  3. `KitKatCompat`：新增 `LegacyInputBufferCache`，KitKat 上 `start()` 后缓存 `inputBuffers` 数组，视频解码与音频解码改用缓存；`VideoDecoder`/`AudioRenderer` 复用 `MediaCodec.BufferInfo`；
+  4. `AndroidMediaSink`/`VideoDecodeQueue`：KitKat 帧龄阈值 400ms（API21+ 保持 800ms）、队列 16 帧/2MiB；`carplay-audio` 线程 `THREAD_PRIORITY_AUDIO`；
+  5. `ScreenStream`：`airplay-screen` 线程 `THREAD_PRIORITY_DISPLAY`，TCP `receiveBufferSize` 请求 512KB 并记录实际值，复用 128 字节 header 缓冲；`AudioStream`：`airplay-audio-rx` 设 `THREAD_PRIORITY_AUDIO`、`airplay-rtcp-rx` 设 `THREAD_PRIORITY_DISPLAY`，复用 `DatagramPacket`；
+  6. `AirPlayCrypto`：`ChaCha20Poly1305` 按线程复用（`ThreadLocal`）；
+  7. `MediaAudioBuffer`：默认音乐缓冲改回 300ms，预设 `[300, 500, 1000]`，与界面“300 毫秒 · 默认”文案一致（已有用户手动保存的 500/1000 保持生效）。
+- **验证**：`:mobile:assembleRelease --offline` 构建通过，产出签名 `DiPlay-Changan-CS75-v1.0.5.apk`（versionCode 33 / versionName 1.0.5-cs75，证书 SHA-256 `10bb5819...5995cb`）。
+
 ---
 
 ## 4. 构建与发布指南

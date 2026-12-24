@@ -183,7 +183,44 @@ class CarPlayController(
         },
     )
     private val executor: ExecutorService = Executors.newSingleThreadExecutor()
-    private val touchExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    // Touch events are latency-critical: keep the sender at display priority and coalesce moves
+    // so a slow event channel can never build a backlog of stale finger positions.
+    private val touchExecutor: ExecutorService = Executors.newSingleThreadExecutor { task ->
+        Thread(task, "carplay-touch").apply {
+            isDaemon = true
+            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY) }
+        }
+    }
+    private val touchLock = Any()
+    private var pendingTouchMove: List<AirPlayContact>? = null
+    private var touchMoveScheduled = false
+    private val touchMovePump = Runnable {
+        while (true) {
+            val contacts = synchronized(touchLock) {
+                val pending = pendingTouchMove
+                if (pending != null) pendingTouchMove = null
+                pending
+            }
+            if (contacts == null) {
+                val empty = synchronized(touchLock) {
+                    if (pendingTouchMove == null) {
+                        touchMoveScheduled = false
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (empty) return@Runnable
+                continue
+            }
+            val session = activeSession ?: continue
+            try {
+                session.sendTouch(contacts)
+            } catch (_: Exception) {
+                // Best effort; the next event or a reconnect will recover.
+            }
+        }
+    }
     private val tunnelExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val hostId = UUID.randomUUID().toString().uppercase(Locale.US)
@@ -413,13 +450,29 @@ class CarPlayController(
         }
     }
 
-    fun sendTouch(contacts: List<AirPlayContact>): Boolean {
+    fun sendTouch(contacts: List<AirPlayContact>, isMove: Boolean = false): Boolean {
         if (closed) return false
         val session = activeSession ?: return false
         return try {
-            touchExecutor.execute { session.sendTouch(contacts) }
+            if (isMove) {
+                val schedule = synchronized(touchLock) {
+                    pendingTouchMove = contacts
+                    if (touchMoveScheduled) {
+                        false
+                    } else {
+                        touchMoveScheduled = true
+                        true
+                    }
+                }
+                if (schedule) touchExecutor.execute(touchMovePump)
+            } else {
+                // DOWN/UP/pointer events are never coalesced and must not wait behind stale moves.
+                synchronized(touchLock) { pendingTouchMove = null }
+                touchExecutor.execute { session.sendTouch(contacts) }
+            }
             true
         } catch (_: Exception) {
+            if (isMove) synchronized(touchLock) { touchMoveScheduled = false }
             false
         }
     }

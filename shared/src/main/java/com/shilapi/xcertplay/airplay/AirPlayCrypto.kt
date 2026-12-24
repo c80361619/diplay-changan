@@ -20,6 +20,13 @@ object AirPlayCrypto {
     private const val NONCE_SIZE = 12
     private const val LABEL_SIZE = 8
     private val random = SecureRandom()
+    // One AEAD engine per thread: allocating ChaCha20Poly1305 for every video frame and audio
+    // packet adds avoidable Dalvik garbage on the decrypt hot paths.
+    private val sealEngine = ThreadLocal<ChaCha20Poly1305>()
+    private val openEngine = ThreadLocal<ChaCha20Poly1305>()
+
+    private fun engine(local: ThreadLocal<ChaCha20Poly1305>): ChaCha20Poly1305 =
+        local.get() ?: ChaCha20Poly1305().also { local.set(it) }
 
     data class X25519KeyPair(val privateKey: ByteArray, val publicKey: ByteArray)
     data class Ed25519KeyPair(val privateKey: ByteArray, val publicKey: ByteArray)
@@ -79,7 +86,7 @@ object AirPlayCrypto {
         plaintext: ByteArray,
         aad: ByteArray = ByteArray(0),
     ): ByteArray {
-        val cipher = ChaCha20Poly1305()
+        val cipher = engine(sealEngine)
         cipher.init(true, AEADParameters(KeyParameter(key), MAC_BITS, nonce, aad))
         val output = ByteArray(cipher.getOutputSize(plaintext.size))
         val length = cipher.processBytes(plaintext, 0, plaintext.size, output, 0)
@@ -93,7 +100,7 @@ object AirPlayCrypto {
         ciphertextAndTag: ByteArray,
         aad: ByteArray = ByteArray(0),
     ): ByteArray {
-        val cipher = ChaCha20Poly1305()
+        val cipher = engine(openEngine)
         cipher.init(false, AEADParameters(KeyParameter(key), MAC_BITS, nonce, aad))
         val output = ByteArray(cipher.getOutputSize(ciphertextAndTag.size))
         val processed = cipher.processBytes(ciphertextAndTag, 0, ciphertextAndTag.size, output, 0)

@@ -134,6 +134,32 @@ fun android.media.MediaCodec.inputBufferCompat(index: Int): java.nio.ByteBuffer?
     if (Build.VERSION.SDK_INT >= 21) getInputBuffer(index)
     else @Suppress("DEPRECATION") inputBuffers?.get(index)
 
+/**
+ * Caches MediaCodec#getInputBuffers() once after start() on KitKat. Each deprecated call allocates
+ * a fresh array plus ByteBuffer wrappers, which is measurable garbage when called per frame/packet.
+ * API 21+ keeps using getInputBuffer(index), which does not allocate.
+ */
+class LegacyInputBufferCache {
+    private var buffers: Array<java.nio.ByteBuffer>? = null
+
+    fun refresh(codec: android.media.MediaCodec) {
+        if (Build.VERSION.SDK_INT < 21) {
+            @Suppress("DEPRECATION")
+            buffers = codec.inputBuffers
+        }
+    }
+
+    fun clear() {
+        buffers = null
+    }
+
+    fun get(codec: android.media.MediaCodec, index: Int): java.nio.ByteBuffer? {
+        if (Build.VERSION.SDK_INT >= 21) return codec.getInputBuffer(index)
+        val cached = buffers ?: return null
+        return if (index in cached.indices) cached[index] else null
+    }
+}
+
 /** MediaCodec#getOutputBuffer(int) is API 21; the deprecated buffers array covers KitKat. */
 fun android.media.MediaCodec.outputBufferCompat(index: Int): java.nio.ByteBuffer? =
     if (Build.VERSION.SDK_INT >= 21) getOutputBuffer(index)

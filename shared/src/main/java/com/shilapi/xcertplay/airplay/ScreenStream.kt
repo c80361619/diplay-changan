@@ -41,7 +41,12 @@ class ScreenStream(private val key: ByteArray, private val onDiagnostic: (String
         bound.reuseAddress = true
         bound.bind(InetSocketAddress(bindAddress, 0))
         server = bound
-        thread = Thread({ accept(bound) }, "airplay-screen").apply { isDaemon = true; start() }
+        thread = Thread({
+            // Receiving, decrypting and Annex B conversion all run here; keep it ahead of
+            // background work so the decoder queue never starves on low-core head units.
+            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY) }
+            accept(bound)
+        }, "airplay-screen").apply { isDaemon = true; start() }
         return bound.localPort
     }
 
@@ -55,6 +60,13 @@ class ScreenStream(private val key: ByteArray, private val onDiagnostic: (String
     private fun accept(bound: ServerSocket) {
         try {
             val accepted = bound.accept()
+            // Keyframes and scene changes arrive in large bursts; a roomy receive buffer keeps
+            // TCP flow control from pacing those bursts.
+            runCatching { accepted.receiveBufferSize = VIDEO_RECEIVE_BUFFER_BYTES }
+            onDiagnostic(
+                "Video TCP receive buffer requested=$VIDEO_RECEIVE_BUFFER_BYTES " +
+                    "actual=${runCatching { accepted.receiveBufferSize }.getOrDefault(-1)}",
+            )
             socket = accepted
             run(accepted)
         } catch (error: Exception) {
@@ -67,9 +79,10 @@ class ScreenStream(private val key: ByteArray, private val onDiagnostic: (String
         val stats = StreamReceiveStats("video", onDiagnostic)
         try {
             val input = sock.getInputStream()
+            val header = ByteArray(HEADER_LEN)
             while (!closed.get()) {
                 stats.reading()
-                val header = readFully(input, HEADER_LEN) ?: break
+                if (!readFullyInto(input, header)) break
                 val bodySize = readU32Le(header, 0)
                 if (bodySize > MAX_BODY) break
                 val body = readFully(input, bodySize) ?: break
@@ -117,13 +130,17 @@ class ScreenStream(private val key: ByteArray, private val onDiagnostic: (String
     private fun readFully(input: InputStream, length: Int): ByteArray? {
         if (length < 0) return null
         val output = ByteArray(length)
+        return if (readFullyInto(input, output)) output else null
+    }
+
+    private fun readFullyInto(input: InputStream, output: ByteArray): Boolean {
         var offset = 0
-        while (offset < length) {
-            val read = input.read(output, offset, length - offset)
-            if (read < 0) return null
+        while (offset < output.size) {
+            val read = input.read(output, offset, output.size - offset)
+            if (read < 0) return false
             offset += read
         }
-        return output
+        return true
     }
 
     private companion object {
@@ -133,6 +150,7 @@ class ScreenStream(private val key: ByteArray, private val onDiagnostic: (String
         const val OP_VIDEO_FRAME = 0
         const val OP_VIDEO_CONFIG = 1
         const val MAX_BODY = 8 * 1024 * 1024
+        const val VIDEO_RECEIVE_BUFFER_BYTES = 512 * 1024
     }
 }
 

@@ -1,7 +1,7 @@
 package com.shilapi.xcertplay.media
 
 import androidx.annotation.RequiresApi
-import com.shilapi.xcertplay.compat.inputBufferCompat
+import com.shilapi.xcertplay.compat.LegacyInputBufferCache
 import com.shilapi.xcertplay.compat.outputBufferCompat
 import com.shilapi.xcertplay.compat.AudioFocusHandle
 import com.shilapi.xcertplay.compat.getSystemServiceCompat
@@ -414,6 +414,15 @@ private class VideoDecoder(
     statsLabel: String? = null,
 ) : Closeable {
     private val queue = VideoDecodeQueue.forDevice()
+    private val legacyInputBuffers = LegacyInputBufferCache()
+    private val bufferInfo = MediaCodec.BufferInfo()
+    // Wired USB CarPlay has a stable link: keep the pipeline close to live on KitKat instead of
+    // silently accumulating up to 800 ms of latency before resyncing.
+    private val maxFrameAgeNs = if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.KITKAT) {
+        LEGACY_MAX_FRAME_AGE_NS
+    } else {
+        MAX_FRAME_AGE_NS
+    }
     @Volatile private var running = true
     @Volatile private var decoder: MediaCodec? = null
     private var outputSurface: Surface? = surface
@@ -457,9 +466,9 @@ private class VideoDecoder(
                     when (job) {
                         is VideoJob.Config -> configureDecoder(job)
                         is VideoJob.Frame -> {
-                            if (System.nanoTime() - job.receivedNs > MAX_FRAME_AGE_NS) {
+                            if (System.nanoTime() - job.receivedNs > maxFrameAgeNs) {
                                 queue.discardFrames()
-                                recoverBacklog("video backlog exceeded 800 ms")
+                                recoverBacklog("video backlog exceeded ${maxFrameAgeNs / 1_000_000} ms")
                             } else feed(job.nalus)
                         }
                         is VideoJob.SurfaceChanged -> changeSurface(job.surface)
@@ -578,6 +587,7 @@ private class VideoDecoder(
             }
             codec.configure(format, surface, null, 0)
             codec.start()
+            legacyInputBuffers.refresh(codec)
             codec
         } catch (error: Exception) {
             runCatching { candidate?.release() }
@@ -670,7 +680,7 @@ private class VideoDecoder(
             dequeue = { codec.dequeueInputBuffer(INPUT_TIMEOUT_US) },
         )
         if (index < 0) { recover("video decoder input stalled"); return }
-        val input = checkNotNull(codec.inputBufferCompat(index)) { "Decoder input buffer unavailable" }
+        val input = checkNotNull(legacyInputBuffers.get(codec, index)) { "Decoder input buffer unavailable" }
         input.clear()
         if (annexB.size <= input.remaining()) {
             input.put(annexB)
@@ -713,7 +723,7 @@ private class VideoDecoder(
     }
 
     private fun drainOutput(codec: MediaCodec) {
-        val info = MediaCodec.BufferInfo()
+        val info = bufferInfo
         while (running) {
             val index = codec.dequeueOutputBuffer(info, 0)
             when {
@@ -759,6 +769,7 @@ private class VideoDecoder(
     private fun releaseDecoder() {
         val codec = decoder
         decoder = null
+        legacyInputBuffers.clear()
         if (codec != null) {
             try {
                 codec.stop()
@@ -778,8 +789,10 @@ private class VideoDecoder(
         const val MAX_INPUT_SIZE = 8 * 1024 * 1024
         const val LEGACY_MAX_INPUT_SIZE = 3 * 1024 * 1024
         const val INPUT_TIMEOUT_US = 10_000L
-        // 800 ms tolerates one slow decode burst on i.MX6 instead of dropping frames and resyncing.
+        // 800 ms tolerates one slow decode burst on Wi-Fi; KitKat runs wired USB and uses a
+        // tighter bound so latency cannot quietly build up for most of a second before resync.
         const val MAX_FRAME_AGE_NS = 800_000_000L
+        const val LEGACY_MAX_FRAME_AGE_NS = 400_000_000L
         val START_CODE = byteArrayOf(0x00, 0x00, 0x00, 0x01)
     }
 }
@@ -815,6 +828,8 @@ private class AudioRenderer(
     @Volatile private var running = true
     @Volatile private var started = false
     private var codec: MediaCodec? = null
+    private val legacyInputBuffers = LegacyInputBufferCache()
+    private val bufferInfo = MediaCodec.BufferInfo()
     private var track: AudioTrack? = null
     private var pcm = ByteArray(64 * 1024)
     private var playbackStarted = false
@@ -849,7 +864,10 @@ private class AudioRenderer(
     private var underrunsAtPlaybackStart = 0
     private var lastPcmWriteNs = 0L
     private var rebufferCount = 0
-    private val thread = Thread(::run, "carplay-audio").apply { isDaemon = true }
+    private val thread = Thread({
+        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) }
+        run()
+    }, "carplay-audio").apply { isDaemon = true }
 
     fun start() {
         if (started) return
@@ -946,6 +964,7 @@ private class AudioRenderer(
                 release = { it.release() },
             ).also {
                 Log.i(TAG, "audio decoder configured mime=$mime name=${it.name}")
+                legacyInputBuffers.refresh(it)
             }
         } catch (error: Exception) {
             Log.e(TAG, "audio decoder configuration failed mime=$mime", error)
@@ -1214,7 +1233,7 @@ private class AudioRenderer(
             }
             return
         }
-        val input = codec.inputBufferCompat(index) ?: return
+        val input = legacyInputBuffers.get(codec, index) ?: return
         input.clear()
         if (payload.size <= input.remaining()) {
             input.put(payload)
@@ -1236,7 +1255,7 @@ private class AudioRenderer(
     }
 
     private fun drainCodec(codec: MediaCodec) {
-        val info = MediaCodec.BufferInfo()
+        val info = bufferInfo
         while (running) {
             val index = codec.dequeueOutputBuffer(info, 0)
             when {
@@ -1425,6 +1444,7 @@ private class AudioRenderer(
         abandonAudioFocus()
         val codec = codec
         this.codec = null
+        legacyInputBuffers.clear()
         if (codec != null) {
             try {
                 codec.stop()

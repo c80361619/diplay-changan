@@ -16,8 +16,8 @@ android {
         // KitKat port: wired CarPlay targets API 19+ (Android 4.4).
         minSdk = 19
         targetSdk = 19
-        versionCode = 32
-        versionName = "1.0.4-cs75"
+        versionCode = 33
+        versionName = "1.0.5-cs75"
         // BouncyCastle + jmdns + the protocol stack exceed 64K methods.
         multiDexEnabled = true
 

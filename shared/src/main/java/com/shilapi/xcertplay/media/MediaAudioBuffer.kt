@@ -1,13 +1,14 @@
 package com.shilapi.xcertplay.media
 
 /**
- * Jitter buffer for streams mapped to the media channel. Wireless CarPlay delivers audio over the same Wi-Fi link as
- * video; radio gaps of several hundred milliseconds are normal, so music needs a buffer that
- * outlasts them. Calls, Siri and navigation prompts keep the small low-latency buffer.
+ * Jitter buffer for streams mapped to the media channel. Wired USB CarPlay has a stable link, so the
+ * default stays at 300 ms to keep audio close to the picture; wireless CarPlay shares the Wi-Fi link
+ * with video and can raise this to 500 or 1000 ms in settings when radio gaps cause dropouts.
+ * Calls, Siri and navigation prompts keep the small low-latency buffer.
  */
 object MediaAudioBuffer {
-    const val DEFAULT_MILLIS = 500
-    val presets = listOf(300, DEFAULT_MILLIS, 1000)
+    const val DEFAULT_MILLIS = 300
+    val presets = listOf(DEFAULT_MILLIS, 500, 1000)
 
     private const val HEADROOM_MILLIS = 200 // room above the start level so bursts after a gap fit
     private const val MIN_TRACK_BUFFER_BYTES = 16 * 1024

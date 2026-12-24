@@ -71,9 +71,10 @@ internal class VideoDecodeQueue(
     fun poll(timeoutMillis: Long): VideoJob? = jobs.poll(timeoutMillis, TimeUnit.MILLISECONDS)
 
     companion object {
-        // Old i.MX6 SoCs have little RAM and slow CPU: keep a much shallower queue and byte budget.
-        private const val LEGACY_MAX_FRAMES = 24
-        private const val LEGACY_MAX_BYTES = 3 * 1024 * 1024
+        // Old i.MX6 SoCs have little RAM and slow CPU: keep a much shallower queue and byte budget so
+        // latency stays low instead of buffering half a second of stale pictures.
+        private const val LEGACY_MAX_FRAMES = 16
+        private const val LEGACY_MAX_BYTES = 2 * 1024 * 1024
 
         fun forDevice(): VideoDecodeQueue =
             if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.KITKAT) {
