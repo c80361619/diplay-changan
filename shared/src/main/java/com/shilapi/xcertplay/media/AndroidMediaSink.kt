@@ -16,6 +16,7 @@ import android.media.MediaFormat
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.Process
 import android.util.Log
 import android.view.Surface
 import com.shilapi.xcertplay.airplay.AudioCodecKind
@@ -412,7 +413,7 @@ private class VideoDecoder(
     private val report: (String) -> Unit,
     statsLabel: String? = null,
 ) : Closeable {
-    private val queue = VideoDecodeQueue()
+    private val queue = VideoDecodeQueue.forDevice()
     @Volatile private var running = true
     @Volatile private var decoder: MediaCodec? = null
     private var outputSurface: Surface? = surface
@@ -424,7 +425,11 @@ private class VideoDecoder(
     private var lastKeyFrameRequestNs = 0L
     // The main screen keeps the historical log format; other screens are labelled.
     private val stats = VideoStats(statsLabel ?: if (streamType == 110) "" else " stream=$streamType")
-    private val thread = Thread(::run, "carplay-video").apply { isDaemon = true; start() }
+    // Decoder feeding must preempt normal background work on single/low-core head units.
+    private val thread = Thread({
+        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY) }
+        run()
+    }, "carplay-video").apply { isDaemon = true; start() }
 
     fun configure(codec: VideoCodec, codecData: ByteArray) {
         queue.offer(VideoJob.Config(codec, codecData))
@@ -454,7 +459,7 @@ private class VideoDecoder(
                         is VideoJob.Frame -> {
                             if (System.nanoTime() - job.receivedNs > MAX_FRAME_AGE_NS) {
                                 queue.discardFrames()
-                                recoverBacklog("video backlog exceeded 500 ms")
+                                recoverBacklog("video backlog exceeded 800 ms")
                             } else feed(job.nalus)
                         }
                         is VideoJob.SurfaceChanged -> changeSurface(job.surface)
@@ -539,10 +544,18 @@ private class VideoDecoder(
 
     private data class DecoderAttempt(val codecName: String?, val tuned: Boolean)
 
+    // Old KitKat decoders over-allocate input buffers from this hint (8 MiB per codec on a
+    // 2 GiB Dalvik heap); 3 MiB still fits any 1080p access unit.
+    private val maxInputSize = if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.KITKAT) {
+        LEGACY_MAX_INPUT_SIZE
+    } else {
+        MAX_INPUT_SIZE
+    }
+
     private fun buildFormat(mime: String, csd: List<ByteArray>, tuned: Boolean): MediaFormat =
         MediaFormat.createVideoFormat(mime, width, height).apply {
             if (tuned) {
-                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, MAX_INPUT_SIZE)
+                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxInputSize)
                 setInteger(MediaFormat.KEY_PRIORITY, 0)
             }
             csd.forEachIndexed { index, bytes -> setByteBuffer("csd-$index", ByteBuffer.wrap(bytes)) }
@@ -620,6 +633,8 @@ private class VideoDecoder(
                 try {
                     codec.setOutputSurface(surface)
                     Log.i(TAG, "video decoder output surface updated")
+                    // Frames in flight were addressed to the old surface; ask for a fresh IDR now.
+                    requestKeyFrameNow()
                     return
                 } catch (error: Exception) {
                     Log.w(TAG, "video decoder output surface update failed; reconfiguring", error)
@@ -628,6 +643,7 @@ private class VideoDecoder(
         }
         releaseDecoder()
         lastConfig?.let(::configureDecoder)
+        if (decoder != null) requestKeyFrameNow()
     }
 
     private fun feed(nalus: ByteArray) {
@@ -685,11 +701,15 @@ private class VideoDecoder(
         requestKeyFrameIfDue()
     }
 
+    private fun requestKeyFrameNow() {
+        lastKeyFrameRequestNs = System.nanoTime()
+        requestKeyFrame()
+    }
+
     private fun requestKeyFrameIfDue() {
         val now = System.nanoTime()
         if (lastKeyFrameRequestNs != 0L && now - lastKeyFrameRequestNs < 1_000_000_000L) return
-        lastKeyFrameRequestNs = now
-        requestKeyFrame()
+        requestKeyFrameNow()
     }
 
     private fun drainOutput(codec: MediaCodec) {
@@ -756,8 +776,10 @@ private class VideoDecoder(
     private companion object {
         const val TAG = "xcertplay-usb"
         const val MAX_INPUT_SIZE = 8 * 1024 * 1024
+        const val LEGACY_MAX_INPUT_SIZE = 3 * 1024 * 1024
         const val INPUT_TIMEOUT_US = 10_000L
-        const val MAX_FRAME_AGE_NS = 500_000_000L
+        // 800 ms tolerates one slow decode burst on i.MX6 instead of dropping frames and resyncing.
+        const val MAX_FRAME_AGE_NS = 800_000_000L
         val START_CODE = byteArrayOf(0x00, 0x00, 0x00, 0x01)
     }
 }

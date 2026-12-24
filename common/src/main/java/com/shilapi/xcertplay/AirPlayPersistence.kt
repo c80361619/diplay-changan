@@ -408,10 +408,20 @@ object AirPlayPersistence {
             .apply()
     }
 
+    private const val LEGACY_MAX_FPS = 30
+
+    /** 4.4 (i.MX6) head units cannot keep up with 60 fps; cap the configured frame rate. */
+    fun maxSupportedFps(): Int =
+        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.KITKAT) {
+            LEGACY_MAX_FPS
+        } else {
+            AirPlayDisplaySettings.MAX_FPS
+        }
+
     fun loadFps(context: Context): Int = AirPlayDisplaySettings.sanitizeFps(
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getInt(KEY_FPS, 30),
-    )
+    ).coerceAtMost(maxSupportedFps())
 
     fun loadMediaBufferMillis(context: Context): Int = com.shilapi.xcertplay.media.MediaAudioBuffer.sanitize(
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -425,7 +435,7 @@ object AirPlayPersistence {
 
     fun saveFps(context: Context, fps: Int) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putInt(KEY_FPS, AirPlayDisplaySettings.sanitizeFps(fps))
+            .putInt(KEY_FPS, AirPlayDisplaySettings.sanitizeFps(fps).coerceAtMost(maxSupportedFps()))
             .apply()
     }
 

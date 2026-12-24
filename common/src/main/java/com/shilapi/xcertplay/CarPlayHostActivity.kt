@@ -29,6 +29,8 @@ import android.util.Log
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.Surface
+import android.view.SurfaceHolder
+import android.view.SurfaceView
 import android.view.TextureView
 import android.view.KeyEvent
 import android.view.View
@@ -243,7 +245,12 @@ class CarPlayHostActivity : ComponentActivity() {
             }
         }
 
-    private var videoView: TextureView? = null
+    // KitKat (i.MX6) uses SurfaceView so decoded frames go straight to the hardware overlay;
+    // TextureView composites through the GPU and is noticeably slower on these head units.
+    private var videoView: View? = null
+    private var videoRoot: FrameLayout? = null
+    private var textureVideoView: TextureView? = null
+    private var surfaceVideoView: SurfaceView? = null
     private var gestureOverlay: View? = null
     private var settingsMenu: View? = null
     private var mfiTargetGroup: RadioGroup? = null
@@ -406,8 +413,7 @@ class CarPlayHostActivity : ComponentActivity() {
         override fun onSurfaceTextureDestroyed(texture: SurfaceTexture): Boolean {
             if (currentSurfaceTexture !== texture) return true
             currentSurface?.let { surface ->
-                sink?.clearSurface(SCREEN_TYPE_MAIN, surface)
-                sink?.clearSurface(SCREEN_TYPE_ALT, surface)
+                detachSurface(surface)
                 surface.release()
             }
             currentSurface = null
@@ -417,6 +423,37 @@ class CarPlayHostActivity : ComponentActivity() {
         }
 
         override fun onSurfaceTextureUpdated(texture: SurfaceTexture) = Unit
+    }
+
+    private val surfaceHolderListener = object : SurfaceHolder.Callback {
+        override fun surfaceCreated(holder: SurfaceHolder) {
+            val surface = holder.surface
+            if (!surface.isValid) return
+            val previous = currentSurface
+            if (previous !== surface) {
+                currentSurface = surface
+                currentSurfaceTexture = null
+            }
+            appendLog(if (previous === surface) "Surface reused" else "Surface created")
+            attachSurface(surface)
+            refreshVideoLayout()
+            scheduleDisplaySize(videoRoot?.width ?: 0, videoRoot?.height ?: 0)
+        }
+
+        override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+            // width/height are the letterboxed video rect; the window size comes from videoRoot.
+            refreshVideoLayout()
+        }
+
+        override fun surfaceDestroyed(holder: SurfaceHolder) {
+            val surface = holder.surface
+            if (currentSurface !== surface) return
+            // SurfaceView owns this Surface and invalidates it when the callback returns.
+            detachSurface(surface)
+            currentSurface = null
+            currentSurfaceTexture = null
+            appendLog("Surface destroyed")
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -866,9 +903,9 @@ class CarPlayHostActivity : ComponentActivity() {
         applyFullscreenMode()
         stageStatusView?.maxWidth = (resources.displayMetrics.widthPixels * 0.78f).toInt()
         scrollLogsToBottom()
-        videoView?.post {
-            val view = videoView ?: return@post
-            scheduleDisplaySize(view.width, view.height)
+        videoRoot?.post {
+            val root = videoRoot ?: return@post
+            scheduleDisplaySize(root.width, root.height)
         }
     }
 
@@ -889,9 +926,9 @@ class CarPlayHostActivity : ComponentActivity() {
         mainHandler.removeCallbacks(expireOldLogLines)
         mainHandler.removeCallbacks(pollConfiguration)
         currentSurface?.let { surface ->
-            sink?.clearSurface(SCREEN_TYPE_MAIN, surface)
-            sink?.clearSurface(SCREEN_TYPE_ALT, surface)
-            surface.release()
+            detachSurface(surface)
+            // Only surfaces created from a SurfaceTexture are owned by this activity.
+            if (currentSurfaceTexture != null) surface.release()
         }
         currentSurface = null
         currentSurfaceTexture = null
@@ -901,11 +938,20 @@ class CarPlayHostActivity : ComponentActivity() {
         super.onDestroy()
     }
 
+    private fun useDirectSurfaceView(): Boolean = Build.VERSION.SDK_INT <= Build.VERSION_CODES.KITKAT
+
     private fun buildContentView(): View {
         val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
-        val video = TextureView(this).apply {
-            isOpaque = false
-            surfaceTextureListener = textureListener
+        val video: View = if (useDirectSurfaceView()) {
+            SurfaceView(this).apply {
+                holder.addCallback(surfaceHolderListener)
+                setBackgroundColor(Color.BLACK)
+            }.also { surfaceVideoView = it }
+        } else {
+            TextureView(this).apply {
+                isOpaque = false
+                surfaceTextureListener = textureListener
+            }.also { textureVideoView = it }
         }
         val gestureLayer = View(this).apply {
             isClickable = true
@@ -913,6 +959,19 @@ class CarPlayHostActivity : ComponentActivity() {
         }
         root.addView(video, FrameLayout.LayoutParams(-1, -1))
         root.addView(gestureLayer, FrameLayout.LayoutParams(-1, -1))
+        root.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+            val width = right - left
+            val height = bottom - top
+            if (width <= 0 || height <= 0) return@addOnLayoutChangeListener
+            if (width == oldRight - oldLeft && height == oldBottom - oldTop) {
+                return@addOnLayoutChangeListener
+            }
+            if (surfaceVideoView != null) {
+                refreshVideoLayout()
+                scheduleDisplaySize(width, height)
+            }
+        }
+        videoRoot = root
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
@@ -1257,7 +1316,7 @@ class CarPlayHostActivity : ComponentActivity() {
             buildStepSliderSection(
                 title = getString(R.string.frame_rate),
                 values = (
-                    AirPlayDisplaySettings.MIN_FPS..AirPlayDisplaySettings.MAX_FPS
+                    AirPlayDisplaySettings.MIN_FPS..AirPlayPersistence.maxSupportedFps()
                     step AirPlayDisplaySettings.FPS_STEP
                     ).toList(),
                 selectedValue = fps,
@@ -2989,6 +3048,10 @@ class CarPlayHostActivity : ComponentActivity() {
     }
 
     private fun currentActivitySize(): DisplaySize? {
+        val root = videoRoot
+        if (root != null && root.width > 0 && root.height > 0) {
+            return DisplaySize(root.width, root.height)
+        }
         val view = videoView
         if (view != null && view.width > 0 && view.height > 0) {
             return DisplaySize(view.width, view.height)
@@ -3079,9 +3142,9 @@ class CarPlayHostActivity : ComponentActivity() {
     }
 
     private fun refreshDisplaySizeAfterLayout() {
-        videoView?.post {
-            val view = videoView ?: return@post
-            scheduleDisplaySize(view.width, view.height)
+        videoRoot?.post {
+            val root = videoRoot ?: return@post
+            scheduleDisplaySize(root.width, root.height)
         }
     }
 
@@ -3237,7 +3300,7 @@ class CarPlayHostActivity : ComponentActivity() {
         if (snapshot.width > 0 && snapshot.height > 0) {
             activeDisplaySize = DisplaySize(snapshot.width, snapshot.height)
         }
-        videoView?.let { updateVideoLayout(it.width, it.height) }
+        refreshVideoLayout()
         val generation = restartGeneration
         snapshot.controller.attachUi(
             createSessionListener(generation),
@@ -3343,7 +3406,7 @@ class CarPlayHostActivity : ComponentActivity() {
         val display = CarPlaySessionDisplay(airPlayConfig.main.widthPixels, airPlayConfig.main.heightPixels,
             displayRotation(), hideTopBar, hideBottomBar, size.width, size.height)
         sessionDisplay = display
-        videoView?.let { updateVideoLayout(it.width, it.height) }
+        refreshVideoLayout()
         CarPlayBackgroundSession.store(next, renderer, size.width, size.height, this, display) { completion ->
             runOnUiThread {
                 shutdown(terminateProcess = false, reason = "DiPlay disconnect", completion = completion)
@@ -3429,7 +3492,7 @@ class CarPlayHostActivity : ComponentActivity() {
                 "keeping CarPlay session canvas=${display.width}x${display.height}"
             appendLog(message)
             Log.i(TAG, message)
-            videoView?.let { updateVideoLayout(it.width, it.height) }
+            refreshVideoLayout()
         } else {
             restartCarPlay(
                 "Display changed ${previous.width}x${previous.height} -> ${size.width}x${size.height}",
@@ -3452,14 +3515,43 @@ class CarPlayHostActivity : ComponentActivity() {
         return CarPlayVideoLayout.fit(display.width, display.height, viewWidth, viewHeight)
     }
 
+    private fun refreshVideoLayout() {
+        if (surfaceVideoView != null) {
+            val root = videoRoot
+            updateVideoLayout(root?.width ?: 0, root?.height ?: 0)
+        } else {
+            val view = textureVideoView ?: return
+            updateVideoLayout(view.width, view.height)
+        }
+    }
+
     private fun updateVideoLayout(viewWidth: Int, viewHeight: Int) {
-        val view = videoView ?: return
         if (viewWidth <= 0 || viewHeight <= 0) return
         val content = contentRect(viewWidth, viewHeight)
-        view.setTransform(Matrix().apply {
-            setScale(content.width / viewWidth, content.height / viewHeight)
-            postTranslate(content.left, content.top)
-        })
+        val texture = textureVideoView
+        if (texture != null) {
+            if (texture.width <= 0 || texture.height <= 0) return
+            texture.setTransform(Matrix().apply {
+                setScale(content.width / texture.width, content.height / texture.height)
+                postTranslate(content.left, content.top)
+            })
+            return
+        }
+        // SurfaceView cannot be transformed: place it exactly over the fitted content rect
+        // inside the root layout. Flip-fit changes are rare (rotation / letterbox changes).
+        val surface = surfaceVideoView ?: return
+        val lp = surface.layoutParams as? FrameLayout.LayoutParams
+            ?: FrameLayout.LayoutParams(viewWidth, viewHeight)
+        val left = Math.round(content.left)
+        val top = Math.round(content.top)
+        val width = Math.round(content.width).coerceAtLeast(1)
+        val height = Math.round(content.height).coerceAtLeast(1)
+        if (lp.width == width && lp.height == height && lp.leftMargin == left && lp.topMargin == top) return
+        lp.width = width
+        lp.height = height
+        lp.leftMargin = left
+        lp.topMargin = top
+        surface.layoutParams = lp
     }
 
     private fun recordDetectedMaximum(size: DisplaySize) {
@@ -3640,6 +3732,11 @@ class CarPlayHostActivity : ComponentActivity() {
             mainHandler.post { completion() }
             if (terminateProcess) Process.killProcess(Process.myPid())
         }
+    }
+
+    private fun detachSurface(surface: Surface) {
+        sink?.clearSurface(SCREEN_TYPE_MAIN, surface)
+        sink?.clearSurface(SCREEN_TYPE_ALT, surface)
     }
 
     private fun attachSurface(surface: Surface) {
@@ -3848,7 +3945,7 @@ class CarPlayHostActivity : ComponentActivity() {
         val forceCarFullscreen = AirPlayPersistence.loadForceCarFullscreen(this)
         if (forceCarFullscreen || (hideTop && hideBottom)) {
             CarFullscreenHelper.applyFullscreen(this, hideStatusBar = hideTop, hideNavBar = hideBottom)
-            CarFullscreenHelper.setupContinuousFullscreen(this)
+            CarFullscreenHelper.setupContinuousFullscreen(this, hideStatusBar = hideTop, hideNavBar = hideBottom)
         } else {
             WindowCompat.setDecorFitsSystemWindows(window, !(hideTop && hideBottom))
             val controller = WindowInsetsControllerCompat(window, window.decorView)

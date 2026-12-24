@@ -112,6 +112,20 @@
   - **根因**：CarPlay 协议标准将音频划分为主音频（Main/Media Audio）和副音频（Alt/Speech Audio，专门用于 Siri、电话及导航提示）。部分老旧车机系统驱动仅对主媒体声道做了 PCM 混音输出，对 Alt Audio 通道的混音支持不完善，导致高德地图默认走的语音提示副通道无声。
   - **规避与解决**：高德地图在 iOS 端提供了 CarPlay 声道选择功能。在 iPhone 端打开【高德地图】➜【我的】➜【设置】➜【导航设置】➜【更多】➜【CarPlay 设置】，将“导航声道”由默认切换为**“媒体声道”**。设置后，导航语音直接混入主媒体声道，随音乐一同通过 AudioTrack 正常发声。
 
+### 3.17 流畅度专项优化（对标 75Play / CarDeck，修复新版较首版卡顿）
+- **回退根因**：
+  1. v1.0.2 的 `CarFullscreenHelper` 每次触摸后 800ms 重新全屏：每次都发 14 个车机广播 + 2 次 `Settings.System.putInt`，且 `WindowCompat`/`WindowInsetsControllerCompat` 与原生 flag 重复下发，4.4 上反复触发系统栏布局；`postDelayed` 还没带 token，连续触摸会叠加多个重应用任务；
+  2. v1.0.1 的 `UsbAutoConfirmService` 注册了全局 `typeWindowContentChanged` 且未限制包名，`notificationTimeout=50`，系统任意界面内容变化都会唤醒无障碍服务；
+  3. 视频渲染一直走 `TextureView`（GPU 合成），未利用 i.MX6 的硬件 overlay，也没有后续 75Play/CarDeck 的解码队列/帧龄/线程优先级调优。
+- **改动**：
+  1. `CarFullscreenHelper`：同一窗口的导航栏隐藏状态不变时不再重发广播/写 Settings；4.4 直接下发原生 `systemUiVisibility` 且仅在与目标 flag 不同时赋值；重新全屏任务按 decorView token 去重、且仅窗口有焦点时执行；`setupContinuousFullscreen` 按实际 `hideTopBar/hideBottomBar` 重应用；
+  2. `CarPlayHostActivity`：API ≤ 19 改用 `SurfaceView` 直出（API 21+ 保留 `TextureView`），`updateVideoLayout` 对 SurfaceView 按内容区调整布局参数，不再用 `setTransform`；
+  3. `VideoDecodeQueue.forDevice()`：KitKat 队列缩为 24 帧 / 3 MiB；`offer` 计数改为无分配遍历；
+  4. `AndroidMediaSink.VideoDecoder`：解码线程 `THREAD_PRIORITY_DISPLAY`；帧龄阈值 500ms→800ms；`KEY_MAX_INPUT_SIZE` 在 KitKat 为 3 MiB；surface 重建/切换后立即请求关键帧（不再被 1 秒节流挡住）；
+  5. 帧率：KitKat 强制上限 30fps（设置页及全屏设置菜单只保留 30fps 选项，`AirPlayPersistence.loadFps/saveFps` 同步钳制）；
+  6. `usb_auto_confirm_service_config.xml`：增加 `packageNames="com.android.systemui,android"`，只接收与 USB 权限弹窗相关的系统包事件。
+- **验证**：`:mobile:assembleDebug` 与 `:mobile:assembleRelease`（含签名与离线 MFi 资产）均编译通过；`shared` 单元测试因分支历史原因（`RemoteMfiAuthenticationClientTest` 依赖 JDK 内置 `sun.net.httpserver`）在 JDK17 下无法编译，与本次改动无关。
+
 ---
 
 ## 4. 构建与发布指南

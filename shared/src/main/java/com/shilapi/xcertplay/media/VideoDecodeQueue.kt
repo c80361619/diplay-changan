@@ -1,5 +1,6 @@
 package com.shilapi.xcertplay.media
 
+import android.os.Build
 import android.view.Surface
 import com.shilapi.xcertplay.airplay.VideoCodec
 import java.util.concurrent.LinkedBlockingQueue
@@ -24,7 +25,7 @@ internal class VideoReferenceChain {
 
 /** Limit latency and memory without ever dropping a reference frame silently. */
 internal class VideoDecodeQueue(
-    // Wi-Fi delivers frames in bursts after a radio gap; the decoder's 250 ms age check bounds latency.
+    // Wi-Fi delivers frames in bursts after a radio gap; the decoder's 800 ms age check bounds latency.
     private val maxFrames: Int = 60,
     private val maxBytes: Int = 8 * 1024 * 1024,
 ) {
@@ -32,9 +33,18 @@ internal class VideoDecodeQueue(
 
     @Synchronized fun offer(job: VideoJob) {
         if (job is VideoJob.Frame) {
-            val frames = jobs.filterIsInstance<VideoJob.Frame>()
-            if (frames.size >= maxFrames || frames.sumOf { it.nalus.size.toLong() } + job.nalus.size > maxBytes) {
-                discardFrames()
+            // Count in place: filterIsInstance allocated a list on every frame, which adds GC
+            // pressure on KitKat devices.
+            var frames = 0
+            var bytes = 0L
+            for (queued in jobs) {
+                if (queued is VideoJob.Frame) {
+                    frames++
+                    bytes += queued.nalus.size
+                }
+            }
+            if (frames >= maxFrames || bytes + job.nalus.size > maxBytes) {
+                discardFramesLocked()
                 jobs.offer(VideoJob.Resync)
             }
             // A single oversized frame is also a lost reference chain.
@@ -44,6 +54,10 @@ internal class VideoDecodeQueue(
     }
 
     @Synchronized fun discardFrames() {
+        discardFramesLocked()
+    }
+
+    private fun discardFramesLocked() {
         // Collection.removeIf is API 24: iterate with the weakly consistent iterator instead.
         val iterator = jobs.iterator()
         while (iterator.hasNext()) {
@@ -55,6 +69,19 @@ internal class VideoDecodeQueue(
     }
 
     fun poll(timeoutMillis: Long): VideoJob? = jobs.poll(timeoutMillis, TimeUnit.MILLISECONDS)
+
+    companion object {
+        // Old i.MX6 SoCs have little RAM and slow CPU: keep a much shallower queue and byte budget.
+        private const val LEGACY_MAX_FRAMES = 24
+        private const val LEGACY_MAX_BYTES = 3 * 1024 * 1024
+
+        fun forDevice(): VideoDecodeQueue =
+            if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.KITKAT) {
+                VideoDecodeQueue(maxFrames = LEGACY_MAX_FRAMES, maxBytes = LEGACY_MAX_BYTES)
+            } else {
+                VideoDecodeQueue()
+            }
+    }
 }
 
 /** Drain output while waiting for input: full output buffers can otherwise starve input forever. */

@@ -6,6 +6,7 @@ import android.content.Intent
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
 import android.view.View
@@ -13,6 +14,8 @@ import android.view.WindowManager
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import java.util.Collections
+import java.util.WeakHashMap
 
 /**
  * 车机全屏与导航栏强力隐藏控制助手
@@ -22,6 +25,15 @@ import androidx.core.view.WindowInsetsControllerCompat
 object CarFullscreenHelper {
     private const val TAG = "CarFullscreenHelper"
     private val mainHandler = Handler(Looper.getMainLooper())
+    private const val REAPPLY_DELAY_MILLIS = 800L
+
+    /**
+     * 每个窗口最后一次下发给车机的导航栏隐藏状态。
+     * 4.4 车机上每次触摸都会触发系统栏可见性回调，如果无条件重新下发 14 个广播 + 2 次 Settings 写入，
+     * 会明显拖慢触摸响应；状态没变时直接跳过。
+     */
+    private val lastNavBarHidden =
+        Collections.synchronizedMap(WeakHashMap<View, Boolean>())
 
     /**
      * 基础沉浸式全屏 Flag 组合
@@ -44,13 +56,15 @@ object CarFullscreenHelper {
         hideNavBar: Boolean = true
     ) {
         val window = activity.window ?: return
+        val decorView = window.decorView
 
         // 1. 设置 Window 基础全屏标志
         runCatching {
             if (hideStatusBar) {
                 window.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+            } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
             }
-            WindowCompat.setDecorFitsSystemWindows(window, !(hideStatusBar && hideNavBar))
         }
 
         // 2. Android 9.0+ 适配异形屏/车机屏幕切口延伸
@@ -62,22 +76,27 @@ object CarFullscreenHelper {
             }
         }
 
-        // 3. AndroidX WindowInsetsControllerCompat 兼容层调用
-        runCatching {
-            val controller = WindowInsetsControllerCompat(window, window.decorView)
-            if (hideStatusBar) controller.hide(WindowInsetsCompat.Type.statusBars())
-            else controller.show(WindowInsetsCompat.Type.statusBars())
+        // 3. Android 5.0+ 走 AndroidX 兼容层；4.4 上该兼容层最终也只是写 systemUiVisibility，
+        //    这里直接走第 4 步的原生 flag，避免重复布局。
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            runCatching {
+                WindowCompat.setDecorFitsSystemWindows(window, !(hideStatusBar && hideNavBar))
+                val controller = WindowInsetsControllerCompat(window, decorView)
+                if (hideStatusBar) controller.hide(WindowInsetsCompat.Type.statusBars())
+                else controller.show(WindowInsetsCompat.Type.statusBars())
 
-            if (hideNavBar) controller.hide(WindowInsetsCompat.Type.navigationBars())
-            else controller.show(WindowInsetsCompat.Type.navigationBars())
+                if (hideNavBar) controller.hide(WindowInsetsCompat.Type.navigationBars())
+                else controller.show(WindowInsetsCompat.Type.navigationBars())
 
-            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            }
         }
 
-        // 4. 底层原生 DecorView systemUiVisibility 强行置位（兼容 Android 4.4 到高版本车机系统）
+        // 4. 底层原生 DecorView systemUiVisibility（兼容 Android 4.4 到高版本车机系统）。
+        //    仅在 flag 确实需要变化时才赋值，避免每次触摸后触发一次无意义的布局。
         runCatching {
-            val decorView = window.decorView
-            var flags = decorView.systemUiVisibility
+            val current = decorView.systemUiVisibility
+            var flags = current
             if (hideStatusBar) {
                 flags = flags or View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
             }
@@ -87,10 +106,12 @@ object CarFullscreenHelper {
             if (hideStatusBar || hideNavBar) {
                 flags = flags or View.SYSTEM_UI_FLAG_LAYOUT_STABLE or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
             }
-            decorView.systemUiVisibility = flags
+            if (flags != current) {
+                decorView.systemUiVisibility = flags
+            }
         }
 
-        // 5. 广播通知车机定制 SystemUI 隐藏左侧/底部导航栏
+        // 5. 广播通知车机定制 SystemUI 隐藏左侧/底部导航栏（状态未变化时内部直接跳过）
         if (hideNavBar) {
             broadcastHeadUnitNavBarState(activity, hide = true)
         }
@@ -100,21 +121,31 @@ object CarFullscreenHelper {
      * 保持全屏状态不被系统或用户触摸破坏
      * 监听 SystemUiVisibilityChange，并在被重置时自动延时重新隐藏
      */
-    fun setupContinuousFullscreen(activity: Activity) {
+    fun setupContinuousFullscreen(
+        activity: Activity,
+        hideStatusBar: Boolean = true,
+        hideNavBar: Boolean = true
+    ) {
         runCatching {
             val decorView = activity.window?.decorView ?: return
             decorView.setOnSystemUiVisibilityChangeListener { visibility ->
-                // 当导航栏或状态栏可见度变为显示时，延时 800ms 重新强制隐藏
-                if ((visibility and View.SYSTEM_UI_FLAG_HIDE_NAVIGATION) == 0 ||
-                    (visibility and View.SYSTEM_UI_FLAG_FULLSCREEN) == 0
-                ) {
-                    mainHandler.removeCallbacksAndMessages(decorView)
-                    mainHandler.postDelayed({
-                        if (!activity.isFinishing && !activity.isDestroyed) {
-                            applyFullscreen(activity, hideStatusBar = true, hideNavBar = true)
-                        }
-                    }, 800L)
+                val statusHidden = !hideStatusBar ||
+                    (visibility and View.SYSTEM_UI_FLAG_FULLSCREEN) != 0
+                val navHidden = !hideNavBar ||
+                    (visibility and View.SYSTEM_UI_FLAG_HIDE_NAVIGATION) != 0
+                if (statusHidden && navHidden) return@setOnSystemUiVisibilityChangeListener
+                // 同一次触摸可能连续回调多次，用 decorView 作为 token 覆盖旧的延时任务。
+                mainHandler.removeCallbacksAndMessages(decorView)
+                val reapply = Runnable {
+                    if (!activity.isFinishing && !activity.isDestroyed && activity.hasWindowFocus()) {
+                        applyFullscreen(activity, hideStatusBar = hideStatusBar, hideNavBar = hideNavBar)
+                    }
                 }
+                mainHandler.postAtTime(
+                    reapply,
+                    decorView,
+                    SystemClock.uptimeMillis() + REAPPLY_DELAY_MILLIS,
+                )
             }
         }
     }
@@ -140,6 +171,14 @@ object CarFullscreenHelper {
      */
     fun broadcastHeadUnitNavBarState(context: Context, hide: Boolean) {
         val ctx = context.applicationContext ?: context
+        // 只有状态发生变化时才真正下发（同一 Activity 的 decorView 作为窗口标识）。
+        val windowKey = (context as? Activity)?.window?.decorView
+        if (windowKey != null) {
+            synchronized(lastNavBarHidden) {
+                if (lastNavBarHidden[windowKey] == hide) return
+                lastNavBarHidden[windowKey] = hide
+            }
+        }
 
         // 1. 比亚迪 DiLink 全屏广播
         sendSafeBroadcast(ctx, Intent("com.byd.intent.action.FULLSCREEN_ACTION").apply {
